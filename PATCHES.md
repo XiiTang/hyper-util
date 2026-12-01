@@ -235,3 +235,16 @@ initial-HTTP/2 admission regression passes. Formatting passes. Strict all-target
 Clippy exits101 with the same 15 library /20 library-test diagnostics on the
 untouched d3b039f pin and this patch (identical diagnostic message multisets).
 No lint is suppressed and no unrelated baseline repair is included.
+
+## Outbound HTTP native pool limits
+
+Upstream limits idle entries per key and removes closed entries on checkout
+or its idle timer. A closed sender can outlive the physical socket and grow
+the retained pool across origin keys. An optional total entry ceiling reaps
+closed keys before declining to cache a sender. A declined insertion leaves
+the current exchange with its own sender. The builder also forwards the
+informational-head and submission controls to Hyper's physical HTTP/2 owner.
+
+Windows pool rt-2eb444fbb6604330ae6f57694dcbf820 passed 104 Hyper-util tests
+with the selected Hyper and h2 sources. Its pool regression exercises shared
+senders across keys and keeps a live lease when its sender cannot be cached.

@@ -83,6 +83,7 @@ struct PoolInner<T, K: Eq + Hash> {
     // state, waiting to receive a new Request to send on the socket.
     idle: HashMap<K, Vec<Idle<T>>>,
     max_idle_per_host: usize,
+    max_idle_total: Option<usize>,
     // These are outstanding Checkouts that are waiting for a socket to be
     // able to send a Request one. This is used when "racing" for a new
     // connection.
@@ -109,6 +110,7 @@ struct WeakOpt<T>(Option<Weak<T>>);
 pub struct Config {
     pub idle_timeout: Option<Duration>,
     pub max_idle_per_host: usize,
+    pub max_idle_total: Option<usize>,
 }
 
 impl Config {
@@ -131,6 +133,7 @@ impl<T, K: Key> Pool<T, K> {
                 idle: HashMap::new(),
                 idle_interval_ref: None,
                 max_idle_per_host: config.max_idle_per_host,
+                max_idle_total: config.max_idle_total,
                 waiters: HashMap::new(),
                 exec,
                 timer,
@@ -345,6 +348,10 @@ impl<T: Poolable, K: Key> PoolInner<T, K> {
             .map_or_else(|| Instant::now(), |t| t.now())
     }
 
+    fn idle_count(&self) -> usize {
+        self.idle.values().map(Vec::len).sum()
+    }
+
     fn put(&mut self, key: K, value: T, __pool_ref: &Arc<Mutex<PoolInner<T, K>>>) {
         if value.can_share() && self.idle.contains_key(&key) {
             trace!("put; existing idle HTTP/2 connection for {:?}", key);
@@ -389,6 +396,17 @@ impl<T: Poolable, K: Key> PoolInner<T, K> {
 
         match value {
             Some(value) => {
+                if let Some(maximum) = self.max_idle_total {
+                    if self.idle_count() >= maximum {
+                        self.idle.retain(|_, entries| {
+                            entries.retain(|entry| entry.value.is_open());
+                            !entries.is_empty()
+                        });
+                        if self.idle_count() >= maximum {
+                            return;
+                        }
+                    }
+                }
                 // borrow-check scope...
                 {
                     let now = self.now();
@@ -895,6 +913,7 @@ mod tests {
             super::Config {
                 idle_timeout: Some(Duration::from_millis(100)),
                 max_idle_per_host: max_idle,
+                max_idle_total: None,
             },
             TokioExecutor::new(),
             Option::<timer::Timer>::None,
@@ -987,6 +1006,56 @@ mod tests {
         );
     }
 
+    #[test]
+    #[cfg(feature = "http2")]
+    fn total_idle_limit_reclaims_closed_entries_across_keys() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        #[derive(Clone)]
+        struct Shared(Arc<AtomicBool>);
+        impl Poolable for Shared {
+            fn is_open(&self) -> bool {
+                self.0.load(Ordering::Relaxed)
+            }
+            fn reserve(self) -> Reservation<Self> {
+                Reservation::Shared(self.clone(), self)
+            }
+            fn can_share(&self) -> bool {
+                true
+            }
+        }
+
+        let pool = pool_no_timer();
+        pool.locked().max_idle_total = Some(1);
+        let first = host_key("first");
+        let second = host_key("second");
+        let live = Shared(Arc::new(AtomicBool::new(true)));
+        pool.pooled(
+            pool.connecting(&first, super::Ver::Http2).unwrap(),
+            live.clone(),
+        );
+        let unpooled = pool.pooled(
+            pool.connecting(&second, super::Ver::Http2).unwrap(),
+            Shared(Arc::new(AtomicBool::new(true))),
+        );
+        assert!(unpooled.is_open());
+        assert_eq!(pool.locked().idle_count(), 1);
+        assert!(pool.locked().idle.contains_key(&first));
+        assert!(!pool.locked().idle.contains_key(&second));
+        live.0.store(false, Ordering::Relaxed);
+        drop(unpooled);
+        pool.pooled(
+            pool.connecting(&second, super::Ver::Http2).unwrap(),
+            Shared(Arc::new(AtomicBool::new(true))),
+        );
+        assert_eq!(pool.locked().idle_count(), 1);
+        assert!(!pool.locked().idle.contains_key(&first));
+        assert!(pool.locked().idle.contains_key(&second));
+    }
+
     #[tokio::test]
     async fn test_pool_timer_removes_expired_realtime() {
         test_pool_timer_removes_expired_inner().await
@@ -1002,6 +1071,7 @@ mod tests {
             super::Config {
                 idle_timeout: Some(Duration::from_millis(10)),
                 max_idle_per_host: usize::MAX,
+                max_idle_total: None,
             },
             TokioExecutor::new(),
             Some(TokioTimer::new()),

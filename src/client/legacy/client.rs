@@ -1088,6 +1088,7 @@ impl Builder {
             pool_config: pool::Config {
                 idle_timeout: Some(Duration::from_secs(90)),
                 max_idle_per_host: usize::MAX,
+                max_idle_total: None,
             },
             pool_timer: None,
         }
@@ -1141,6 +1142,12 @@ impl Builder {
     }
 
     // HTTP/1 options
+
+    /// Set the total number of cached senders across connection keys.
+    pub fn pool_max_idle_total(&mut self, max: Option<usize>) -> &mut Self {
+        self.pool_config.max_idle_total = max;
+        self
+    }
 
     /// Sets the exact size of the read buffer to *always* use.
     ///
@@ -1458,6 +1465,20 @@ impl Builder {
     #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
     pub fn http2_max_frame_size(&mut self, sz: impl Into<Option<u32>>) -> &mut Self {
         self.h2_builder.max_frame_size(sz);
+        self
+    }
+
+    /// Discard validated informational heads on HTTP/2 connections.
+    #[cfg(feature = "http2")]
+    pub fn http2_discard_informational_responses(&mut self, enabled: bool) -> &mut Self {
+        self.h2_builder.discard_informational_responses(enabled);
+        self
+    }
+
+    /// Set the local limit for HTTP/2 submissions per physical connection.
+    #[cfg(feature = "http2")]
+    pub fn http2_max_submissions(&mut self, max: usize) -> &mut Self {
+        self.h2_builder.max_submissions(max);
         self
     }
 
