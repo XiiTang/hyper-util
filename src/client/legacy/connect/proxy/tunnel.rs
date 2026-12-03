@@ -262,7 +262,7 @@ where
                     &buf[start..pos],
                     response.code,
                     status.is_complete(),
-                ))
+                ));
             }
             Some(100 | 102..=299) | None => {}
             Some(_) => {
@@ -270,7 +270,7 @@ where
                     &buf[start..pos],
                     response.code,
                     status.is_complete(),
-                ))
+                ));
             }
         }
         if status.is_partial() {
@@ -366,7 +366,11 @@ mod tests {
         let err = handshake(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
             .await
             .unwrap_err();
-        assert!(matches!(err, TunnelError::ProxyAuthRequired));
+        assert!(matches!(
+            err,
+            TunnelError::Response { status: Some(407), ref error, .. }
+                if matches!(**error, TunnelError::ProxyAuthRequired)
+        ));
     }
 
     #[tokio::test]
@@ -374,12 +378,20 @@ mod tests {
         let err = handshake(b"HTTP/1.1 500 Internal Server Error\r\n\r\n")
             .await
             .unwrap_err();
-        assert!(matches!(err, TunnelError::TunnelUnsuccessful));
+        assert!(matches!(
+            err,
+            TunnelError::Response { status: Some(500), ref error, .. }
+                if matches!(**error, TunnelError::TunnelUnsuccessful)
+        ));
     }
 
     #[tokio::test]
     async fn malformed_status_is_rejected() {
         let err = handshake(b"HTTP/1.1 2000 OK\r\n\r\n").await.unwrap_err();
-        assert!(matches!(err, TunnelError::TunnelUnsuccessful));
+        assert!(matches!(
+            err,
+            TunnelError::Response { status: None, ref error, .. }
+                if matches!(**error, TunnelError::TunnelUnsuccessful)
+        ));
     }
 }

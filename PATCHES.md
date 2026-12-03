@@ -186,6 +186,9 @@ existing connection_error API. No connector bounds change.
 The pinned immediate CONNECT refusal, informational/success parsing, early
 tunnel-byte preservation, receive bounds and SOCKS addressing remain. No read
 is added to finish evidence; malformed replies retain only examined prefixes.
+Release 0.1.21's `tunnel` tests for 407, 500 and a malformed status match the
+bare refusal; with this patch the refusal arrives inside `Response`, so those
+tests assert its parsed status and the inner refusal.
 
 Regression evidence on macOS arm64, Rust 1.98.1, through build-slot:
 
