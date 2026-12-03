@@ -315,8 +315,8 @@ impl std::fmt::Display for TunnelError {
 impl std::error::Error for TunnelError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            TunnelError::Io(ref e) => Some(e),
-            TunnelError::ConnectFailed(ref e) => Some(&**e),
+            TunnelError::Io(e) => Some(e),
+            TunnelError::ConnectFailed(e) => Some(&**e),
             TunnelError::Response { error, .. } => Some(&**error),
             _ => None,
         }
