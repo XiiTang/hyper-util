@@ -4,8 +4,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tower_service::Service;
 
+use hyper_util::client::legacy::connect::proxy::{
+    SocksError, SocksReplyStage, SocksV4, SocksV5, Tunnel, TunnelError,
+};
 use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::client::legacy::connect::proxy::{SocksV4, SocksV5, Tunnel};
 
 #[cfg(not(miri))]
 #[tokio::test]
@@ -700,4 +702,243 @@ async fn test_socks_v4_with_ipv6_target_fails() {
 
     t1.await.expect("task - client");
     t2.await.expect("task - proxy");
+}
+
+#[tokio::test]
+async fn fragmented_connect_preserves_bytes_following_the_response_header() {
+    for split in [1, 8, 12, 17] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            let response = b"HTTP/1.1 200 OK\r\nX-Test: yes\r\n\r\nTUNNEL";
+            stream.write_all(&response[..split]).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            stream.write_all(&response[split..]).await.unwrap();
+        });
+        let mut connector = Tunnel::new(proxy, HttpConnector::new());
+        let connection = connector
+            .call("https://origin.test".parse().unwrap())
+            .await
+            .unwrap();
+        let mut stream = connection.into_inner();
+        let mut bytes = [0; 6];
+        stream.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"TUNNEL");
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_invalid_connect_prefix_is_rejected_while_the_proxy_stays_open() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = format!("http://{}", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(stream.read_u8().await.unwrap());
+        }
+        stream.write_all(b"SSH-2.0-peer\r\n").await.unwrap();
+        let mut rest = Vec::new();
+        if let Err(error) = stream.read_to_end(&mut rest).await {
+            // Early rejection may reset TCP while greeting bytes remain unread.
+            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+        }
+        assert!(rest.is_empty());
+    });
+    let mut connector = Tunnel::new(proxy, HttpConnector::new());
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        connector.call("https://origin.test".parse().unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        result.err().unwrap().to_string(),
+        "tunnel error: unsuccessful"
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn final_connect_refusals_are_reported_while_the_proxy_stays_open() {
+    for status in [
+        "407 Proxy Authentication Required",
+        "403 Forbidden",
+        "099 Invalid",
+        "101 Switching Protocols",
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            // No terminating blank line and no EOF: only the refused status is known.
+            stream
+                .write_all(format!("HTTP/1.1 {status}\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut rest = Vec::new();
+            if let Err(error) = stream.read_to_end(&mut rest).await {
+                assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+            }
+            assert!(rest.is_empty());
+        });
+        let mut connector = Tunnel::new(proxy, HttpConnector::new());
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            connector.call("https://origin.test".parse().unwrap()),
+        )
+        .await
+        .expect("a known final refusal must not await headers or EOF");
+        let error = result.err().unwrap();
+        match error {
+            TunnelError::Response {
+                head,
+                status: received,
+                head_complete,
+                error,
+            } => {
+                assert_eq!(received, status[..3].parse::<u16>().ok());
+                assert!(!head_complete);
+                assert!(if status.starts_with("407") {
+                    matches!(*error, TunnelError::ProxyAuthRequired)
+                } else {
+                    matches!(*error, TunnelError::TunnelUnsuccessful)
+                });
+                assert!(head
+                    .windows(3)
+                    .any(|bytes| bytes == &status.as_bytes()[..3]));
+                assert!(format!("HTTP/1.1 {status}\r\n")
+                    .as_bytes()
+                    .starts_with(&head));
+                assert!(!head.is_empty());
+            }
+            other => panic!("lost the native received status: {other}"),
+        }
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn failed_socks_exchanges_keep_consumed_reply_and_original_auth_status() {
+    for authentication in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut greeting = [0; 3];
+            stream.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 1, if authentication { 2 } else { 0 }]);
+            stream.write_all(&[5, greeting[2]]).await.unwrap();
+            if authentication {
+                let mut auth = [0; 5];
+                stream.read_exact(&mut auth).await.unwrap();
+                assert_eq!(&auth, &[1, 1, b'u', 1, b'p']);
+                stream.write_all(&[1, 7]).await.unwrap();
+            } else {
+                // IPv4 command request, then a malformed address type followed
+                // by bytes the parser never examines.
+                let mut command = [0; 10];
+                stream.read_exact(&mut command).await.unwrap();
+                stream.write_all(&[5, 0, 0, 255, 9, 8, 7]).await.unwrap();
+            }
+        });
+        let mut connector = SocksV5::new(proxy, HttpConnector::new());
+        if authentication {
+            connector = connector.with_auth("u".into(), "p".into());
+        }
+        let error = connector
+            .call("http://127.0.0.1:80".parse().unwrap())
+            .await
+            .err()
+            .unwrap();
+        peer.await.unwrap();
+        match error {
+            SocksError::Response {
+                stage,
+                bytes,
+                complete,
+                ..
+            } => {
+                if authentication {
+                    assert!(matches!(stage, SocksReplyStage::Authentication));
+                    assert_eq!(bytes.as_ref(), &[1, 7]);
+                    assert!(complete);
+                } else {
+                    assert!(matches!(stage, SocksReplyStage::Command));
+                    assert_eq!(bytes.as_ref(), &[5, 0, 0, 255]);
+                    assert!(!complete);
+                }
+            }
+            other => panic!("lost the consumed reply: {other}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_connect_reads_keep_exact_eof_and_head_limit_prefixes() {
+    for limit in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let bytes = if limit {
+            let mut bytes = b"HTTP/1.1 200 OK\r\nX: ".to_vec();
+            bytes.resize(8192, b'x');
+            bytes
+        } else {
+            b"HTTP/1.1 200 OK\r\nX: partial".to_vec()
+        };
+        let sent = bytes.clone();
+        let peer = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            socket.write_all(&sent).await.unwrap();
+        });
+        let mut connector = Tunnel::new(proxy, HttpConnector::new());
+        let error = connector
+            .call("https://origin.test/".parse().unwrap())
+            .await
+            .err()
+            .unwrap();
+        peer.await.unwrap();
+        match error {
+            TunnelError::Response {
+                head,
+                status,
+                head_complete,
+                error,
+            } => {
+                assert_eq!(head.as_ref(), bytes);
+                assert_eq!(status, None);
+                assert!(!head_complete);
+                assert!(if limit {
+                    matches!(*error, TunnelError::ProxyHeadersTooLong)
+                } else {
+                    matches!(*error, TunnelError::TunnelUnexpectedEof)
+                });
+            }
+            other => panic!("lost the received prefix: {other}"),
+        }
+    }
 }

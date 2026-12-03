@@ -13,7 +13,7 @@ use tower_service::Service;
 
 use bytes::BytesMut;
 
-use super::{Handshaking, SocksError};
+use super::{Handshaking, SocksError, SocksReplyStage};
 
 /// Tunnel Proxy via SOCKSv5
 ///
@@ -159,14 +159,20 @@ impl SocksConfig {
                 }
 
                 State::ReadingNegRes => {
-                    let res: NegotiationRes = super::read_message(&mut conn, &mut recv_buf).await?;
+                    let (res, bytes): (NegotiationRes, _) =
+                        super::read_observed(&mut conn, &mut recv_buf, SocksReplyStage::Method)
+                            .await?;
 
                     if res.0 == AuthMethod::NoneAcceptable {
-                        return Err(SocksV5Error::Auth(AuthError::Unsupported).into());
+                        return Err(SocksError::from(SocksV5Error::Auth(AuthError::Unsupported))
+                            .response(SocksReplyStage::Method, bytes, true));
                     }
 
                     if res.0 != method {
-                        return Err(SocksV5Error::Auth(AuthError::MethodMismatch).into());
+                        return Err(SocksError::from(SocksV5Error::Auth(
+                            AuthError::MethodMismatch,
+                        ))
+                        .response(SocksReplyStage::Method, bytes, true));
                     }
 
                     if self.optimistic {
@@ -198,11 +204,16 @@ impl SocksConfig {
                 }
 
                 State::ReadingAuthRes => {
-                    let res: AuthenticationRes =
-                        super::read_message(&mut conn, &mut recv_buf).await?;
+                    let (res, bytes): (AuthenticationRes, _) = super::read_observed(
+                        &mut conn,
+                        &mut recv_buf,
+                        SocksReplyStage::Authentication,
+                    )
+                    .await?;
 
                     if !res.0 {
-                        return Err(SocksV5Error::Auth(AuthError::Failed).into());
+                        return Err(SocksError::from(SocksV5Error::Auth(AuthError::Failed))
+                            .response(SocksReplyStage::Authentication, bytes, true));
                     }
 
                     if self.optimistic {
@@ -227,12 +238,18 @@ impl SocksConfig {
                 }
 
                 State::ReadingProxyRes => {
-                    let res: ProxyRes = super::read_message(&mut conn, &mut recv_buf).await?;
+                    let (res, bytes): (ProxyRes, _) =
+                        super::read_observed(&mut conn, &mut recv_buf, SocksReplyStage::Command)
+                            .await?;
 
                     if res.0 == Status::Success {
                         return Ok(conn);
                     } else {
-                        return Err(SocksV5Error::Command(res.0).into());
+                        return Err(SocksError::from(SocksV5Error::Command(res.0)).response(
+                            SocksReplyStage::Command,
+                            bytes,
+                            true,
+                        ));
                     }
                 }
             }
@@ -274,6 +291,57 @@ where
         Handshaking {
             fut: Box::pin(fut),
             _marker: Default::default(),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "tokio"))]
+mod tests {
+    use super::*;
+    use crate::rt::TokioIo;
+
+    #[tokio::test]
+    async fn uri_hosts_preserve_socks_address_types() {
+        let cases = [
+            (
+                "http://[2001:db8::1]:443",
+                vec![
+                    5, 1, 0, 4, 32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 187,
+                ],
+            ),
+            (
+                "http://127.0.0.1:443",
+                vec![5, 1, 0, 1, 127, 0, 0, 1, 1, 187],
+            ),
+            (
+                "http://example.test:443",
+                [vec![5, 1, 0, 3, 12], b"example.test".to_vec(), vec![1, 187]].concat(),
+            ),
+        ];
+        for (destination, expected_request) in cases {
+            for local_dns in [false, true] {
+                // Domain resolution belongs to the proxy in this fixture.
+                if local_dns && destination.contains("example.test") {
+                    continue;
+                }
+                let destination: Uri = destination.parse().unwrap();
+                let peer = tokio_test::io::Builder::new()
+                    .write(&[5, 1, 0])
+                    .read(&[5, 0])
+                    .write(&expected_request)
+                    .read(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+                    .build();
+                let mut config = SocksConfig::new("http://127.0.0.1:1080".parse().unwrap());
+                config.local_dns = local_dns;
+                config
+                    .execute::<_, std::io::Error>(
+                        TokioIo::new(peer),
+                        crate::client::strip_ipv6_brackets(destination.host().unwrap()).to_owned(),
+                        destination.port_u16().unwrap(),
+                    )
+                    .await
+                    .unwrap();
+            }
         }
     }
 }

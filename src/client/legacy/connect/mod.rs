@@ -82,6 +82,9 @@ mod http;
 
 pub mod proxy;
 
+mod admission;
+pub use admission::ConnectionAdmission;
+
 pub(crate) mod capture;
 pub use capture::{CaptureConnection, capture_connection};
 
@@ -441,3 +444,11 @@ mod tests {
         assert_eq!(ex2.get::<Ex2>(), Some(&Ex2("hiccup")));
     }
 }
+
+mod owned;
+pub use owned::OwnedTransport;
+
+#[cfg(feature = "tokio")]
+mod socket;
+#[cfg(feature = "tokio")]
+pub use socket::{SocketAdmission, SocketAdmissionRefused, SocketConnector};

@@ -22,7 +22,7 @@ use tracing::{debug, trace, warn};
 #[cfg(feature = "tokio")]
 use super::connect::HttpConnector;
 use super::connect::capture::CaptureConnectionExtension;
-use super::connect::{Alpn, Connect, Connected, Connection};
+use super::connect::{Alpn, Connect, Connected, Connection, ConnectionAdmission};
 use super::pool::{self, Ver};
 
 use crate::common::{Exec, Lazy, SyncWrapper, lazy as hyper_lazy, timer};
@@ -55,6 +55,7 @@ struct Config {
 /// Client errors
 pub struct Error {
     kind: ErrorKind,
+    unstarted_on_reused_connection: bool,
     source: Option<Box<dyn StdError + Send + Sync>>,
     #[cfg(any(feature = "http1", feature = "http2"))]
     connect_info: Option<Connected>,
@@ -75,6 +76,7 @@ macro_rules! e {
     ($kind:ident) => {
         Error {
             kind: ErrorKind::$kind,
+            unstarted_on_reused_connection: false,
             source: None,
             connect_info: None,
         }
@@ -82,6 +84,7 @@ macro_rules! e {
     ($kind:ident, $src:expr) => {
         Error {
             kind: ErrorKind::$kind,
+            unstarted_on_reused_connection: false,
             source: Some($src.into()),
             connect_info: None,
         }
@@ -251,12 +254,13 @@ where
                 Err(TrySendError::Nope(err)) => return Err(err),
                 Err(TrySendError::Retryable {
                     mut req,
-                    error,
+                    mut error,
                     connection_reused,
                 }) => {
                     if !self.config.retry_canceled_requests || !connection_reused {
                         // if client disabled, don't retry
                         // a fresh connection means we definitely can't retry
+                        error.unstarted_on_reused_connection = connection_reused;
                         return Err(error);
                     }
 
@@ -277,7 +281,10 @@ where
         pool_key: PoolKey,
     ) -> Result<Response<hyper::body::Incoming>, TrySendError<B>> {
         let mut pooled = self
-            .connection_for(pool_key)
+            .connection_for(
+                pool_key,
+                req.extensions().get::<ConnectionAdmission>().is_some(),
+            )
             .await
             // `connection_for` already retries checkout errors, so if
             // it returns an error, there's not much else to retry
@@ -285,6 +292,17 @@ where
 
         if let Some(conn) = req.extensions_mut().get_mut::<CaptureConnectionExtension>() {
             conn.set(&pooled.conn_info);
+        }
+
+        if let Some(admission) = req.extensions().get::<ConnectionAdmission>() {
+            admission
+                .check(pooled.conn_info.clone())
+                .await
+                .map_err(|error| {
+                    TrySendError::Nope(
+                        e!(SendRequest, error).with_connect_info(pooled.conn_info.clone()),
+                    )
+                })?;
         }
 
         if pooled.is_http1() {
@@ -368,9 +386,10 @@ where
     async fn connection_for(
         &self,
         pool_key: PoolKey,
+        foreground: bool,
     ) -> Result<pool::Pooled<PoolClient<B>, PoolKey>, Error> {
         loop {
-            match self.one_connection_for(pool_key.clone()).await {
+            match self.one_connection_for(pool_key.clone(), foreground).await {
                 Ok(pooled) => return Ok(pooled),
                 Err(ClientConnectError::Normal(err)) => return Err(err),
                 Err(ClientConnectError::CheckoutIsClosed(reason)) => {
@@ -391,6 +410,7 @@ where
     async fn one_connection_for(
         &self,
         pool_key: PoolKey,
+        foreground: bool,
     ) -> Result<pool::Pooled<PoolClient<B>, PoolKey>, ClientConnectError> {
         // Return a single connection if pooling is not enabled
         if !self.pool.is_enabled() {
@@ -398,6 +418,31 @@ where
                 .connect_to(pool_key)
                 .await
                 .map_err(ClientConnectError::Normal);
+        }
+
+        if foreground {
+            // A caller's dial may await authority. Never leave an unused dial
+            // running if a connection returns to the pool while it waits.
+            if let Some(result) = self.pool.checkout(pool_key.clone()).now_or_never() {
+                match result {
+                    Ok(pooled) => return Ok(pooled),
+                    Err(error) if error.is_canceled() => {}
+                    Err(error) => return Err(ClientConnectError::Normal(e!(Connect, error))),
+                }
+            }
+            return match self.connect_to(pool_key.clone()).await {
+                Ok(pooled) => Ok(pooled),
+                Err(error) if error.is_canceled() => {
+                    self.pool.checkout(pool_key).await.map_err(|error| {
+                        if self.config.ver == Ver::Http2 && error.is_canceled() {
+                            ClientConnectError::CheckoutIsClosed(error)
+                        } else {
+                            ClientConnectError::Normal(e!(Connect, error))
+                        }
+                    })
+                }
+                Err(error) => Err(ClientConnectError::Normal(error)),
+            };
         }
 
         // This actually races 2 different futures to try to get a ready
@@ -1043,6 +1088,7 @@ impl Builder {
             pool_config: pool::Config {
                 idle_timeout: Some(Duration::from_secs(90)),
                 max_idle_per_host: usize::MAX,
+                max_idle_total: None,
             },
             pool_timer: None,
         }
@@ -1096,6 +1142,12 @@ impl Builder {
     }
 
     // HTTP/1 options
+
+    /// Set the total number of cached senders across connection keys.
+    pub fn pool_max_idle_total(&mut self, max: Option<usize>) -> &mut Self {
+        self.pool_config.max_idle_total = max;
+        self
+    }
 
     /// Sets the exact size of the read buffer to *always* use.
     ///
@@ -1416,6 +1468,20 @@ impl Builder {
         self
     }
 
+    /// Discard validated informational heads on HTTP/2 connections.
+    #[cfg(feature = "http2")]
+    pub fn http2_discard_informational_responses(&mut self, enabled: bool) -> &mut Self {
+        self.h2_builder.discard_informational_responses(enabled);
+        self
+    }
+
+    /// Set the local limit for HTTP/2 submissions per physical connection.
+    #[cfg(feature = "http2")]
+    pub fn http2_max_submissions(&mut self, max: usize) -> &mut Self {
+        self.h2_builder.max_submissions(max);
+        self
+    }
+
     /// Sets the max size of received header frames for HTTP2.
     ///
     /// Default is currently 16KB, but can change.
@@ -1588,7 +1654,8 @@ impl Builder {
     /// connection was found to be unusable.
     ///
     /// When this is set to `false`, the related `ResponseFuture` would instead
-    /// resolve to an `Error::Cancel`.
+    /// resolve to an error. [`Error::is_unstarted_on_reused_connection`]
+    /// identifies a recovered request on a reused connection.
     ///
     /// Default is `true`.
     #[inline]
@@ -1683,6 +1750,15 @@ impl Error {
     /// Returns true if this was an error from `Connect`.
     pub fn is_connect(&self) -> bool {
         matches!(self.kind, ErrorKind::Connect)
+    }
+
+    /// Whether the request never started on an idle, reused connection.
+    ///
+    /// This fact is retained when `retry_canceled_requests(false)` returns the
+    /// recovered request's error instead of resending it. It is false for fresh
+    /// connections and for errors after the request was taken for dispatch.
+    pub fn is_unstarted_on_reused_connection(&self) -> bool {
+        self.unstarted_on_reused_connection
     }
 
     /// Returns the info of the client connection on which this error occurred.

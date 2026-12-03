@@ -23,6 +23,7 @@ bytes = "1.7.1"
 futures-channel = { version = "0.3", optional = true }
 futures-util = { version = "0.3.16", default-features = false, optional = true }
 http = "1.0"
+httparse = "1.10"
 http-body = "1.0.0"
 httparse = { version = "1", optional = true }
 hyper = "1.9.0"
@@ -113,3 +114,8 @@ required-features = ["server", "http1", "tokio"]
 [[example]]
 name = "server_graceful"
 required-features = ["tokio", "server-graceful", "server-auto"]
+
+[[test]]
+name = "reused_connection_retry"
+path = "tests/reused_connection_retry.rs"
+required-features = ["client-legacy", "http1", "tokio"]
