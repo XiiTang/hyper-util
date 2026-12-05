@@ -1,24 +1,24 @@
-# Boundless SOCKS patch
+# Boundless hyper-util patches
 
-Based on upstream `v0.1.20` (`b23a13e2b7ee73e15ba008cd9b19dcd2d3861957`).
+Based on upstream `v0.1.21` (`23a868965964c1d6bb1b94f30ba4c420a4bebe7c`).
 Retain upstream history and license; keep application behavior outside this fork.
-
-URI IPv6 brackets are normalized before connection setup using the shared
-upstream helper from #302/#306. The original fork-specific classification branch
-has been removed. Literals retain their IP wire address types and domains retain
-proxy-side DNS behavior. This patch adds no DNS lookup, retry or route fallback.
-
-```sh
-cargo test --features full --lib uri_hosts_preserve_socks_address_types
-```
-
-The regression checks exact SOCKS handshake bytes for IPv6, IPv4 and domains,
-including both DNS modes for literals. Boundless additionally tests fixed local
-resolver answers, proxy-side DNS and username/password authentication.
+The patches were first written on `v0.1.20` (`b23a13e2b7ee73e15ba008cd9b19dcd2d3861957`)
+and earlier commits. Comparisons and evidence naming those bases are historical.
+The current qualification is 93 hyper-util tests passed at `22e01162` (pool run
+`rt-dfc74e0a3c4240e58f42677afa619bc7`). It covers the proxy tunnel, the pool
+and the legacy client.
 
 Boundless consumes a full commit SHA. Before updating that pin, compare with the
-upstream release and run both fork and downstream regressions. Remove the fork
-override when an official release provides this behavior and those checks pass.
+upstream release and run both fork and downstream regressions.
+
+## Retired by 0.1.21: SOCKS URI normalization (historical)
+
+On 0.1.20 the fork normalized URI IPv6 brackets before connection setup, using
+the shared upstream helper from #302/#306. Release 0.1.21 contains that
+normalization, so the fork carries no code for it. The regression
+`cargo test --features full --lib uri_hosts_preserve_socks_address_types` stays.
+It checks exact SOCKS handshake bytes for IPv6, IPv4 and domains, including
+both DNS modes for literals.
 
 ## Release-covered proxy and idle behavior
 
@@ -31,9 +31,10 @@ still owns subsequent tunnel bytes.
 
 ## Preserve an unstarted reused-connection failure (driver plan v23 W7a, Rule 8)
 
-At 66402f8, `src/client/legacy/client.rs:257-261` returns the native
+At 66402f8, and unchanged at v0.1.21 (`src/client/legacy/client.rs:254-261`,
+`is_canceled` private at :1701), `src/client/legacy/client.rs:257-261` returns the native
 error when `retry_canceled_requests(false)` is set, discarding the
-`connection_reused` fact. `Error::is_canceled` is private (:1659) and cannot
+`connection_reused` fact. `Error::is_canceled` is private (:1659 at 66402f8) and cannot
 distinguish that case from other cancellations. The caller cannot identify
 which requests it may resend without parsing text or guessing.
 
@@ -177,7 +178,8 @@ this test follow-up.
 
 ## W5-D8: returned error and received reply fidelity
 
-Upstream d480d9f8 discards CONNECT heads/status and consumed SOCKS replies
+Upstream d480d9f8, and still v0.1.21 (`src/client/legacy/connect/proxy/tunnel.rs:211-228`),
+discards CONNECT heads/status and consumed SOCKS replies
 at error exits; SocksError exposes no I/O source. Retain only already read
 head/consumed reply bytes and original authentication status in returned error
 wrappers, before parser advancement or bool/enum reduction. Expose existing
@@ -190,12 +192,12 @@ Release 0.1.21's `tunnel` tests for 407, 500 and a malformed status match the
 bare refusal; with this patch the refusal arrives inside `Response`, so those
 tests assert its parsed status and the inner refusal.
 
-Regression evidence on macOS arm64, Rust 1.98.1, through build-slot:
+Historical regression evidence, before the 0.1.21 rebuild, on macOS arm64, Rust 1.98.1, through build-slot:
 
 - `cargo test -p hyper-util --locked --features full --config <consumer patches> -- final_connect_refusals failed_socks_exchanges fragmented_connect failed_connect_reads returned_source_tests`: exit 0, five tests passed. Real CONNECT peers cover immediate final refusal, exact EOF/8192-byte prefixes and preserved early tunnel bytes. SOCKS peers cover original authentication status and an examined malformed command prefix; the typed I/O test keeps its source after native destruction.
 - Strict `cargo clippy -p hyper-util --lib --tests --locked --features full --config <consumer patches> -- -D warnings`: exit 101, 17 library and 24 library-test diagnostics, all in files unchanged from aa6eb542 (legacy client/pool/connect HTTP/DNS, client cache/singleton and server auto). No D8 diagnostic, unrelated fix or waiver.
 
-The final targeted preservation rerun used the same feature/config selection and exited 0: eleven tests passed (the five reply/source cases above, reused-connection retry opt-out/unstarted preservation, and all five socket/DNS admission and transport-extraction ownership cases).
+Historical: the final targeted preservation rerun used the same feature/config selection and exited 0: eleven tests passed (the five reply/source cases above, reused-connection retry opt-out/unstarted preservation, and all five socket/DNS admission and transport-extraction ownership cases).
 
 The consumer patch configuration selects its pinned hyper/rustls and the D8 h2/reqwest work branches. Boundless's adapter tests exercise the published Git pins, including the declared-hop and optional-capture effects. Pre-landing lanes remain the landing owner's gate.
 
