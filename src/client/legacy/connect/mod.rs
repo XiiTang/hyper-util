@@ -447,8 +447,3 @@ mod tests {
 
 mod owned;
 pub use owned::OwnedTransport;
-
-#[cfg(feature = "tokio")]
-mod socket;
-#[cfg(feature = "tokio")]
-pub use socket::{SocketAdmission, SocketAdmissionRefused, SocketConnector};

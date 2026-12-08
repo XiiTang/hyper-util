@@ -8,78 +8,27 @@ use pin_project_lite::pin_project;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, BytesMut};
 
 use hyper::rt::Read;
 
-/// Failure while opening a transport or performing SOCKS negotiation.
 #[derive(Debug)]
 pub enum SocksError<C> {
-    /// The underlying connector failed.
     Inner(C),
-    /// SOCKS I/O failed.
     Io(std::io::Error),
 
-    /// No acceptable target address was resolved.
     DnsFailure,
-    /// The target has no host.
     MissingHost,
-    /// The target has no port.
     MissingPort,
 
-    /// A SOCKS4 refusal.
     V4(SocksV4Error),
-    /// A SOCKS5 refusal.
     V5(SocksV5Error),
 
-    /// The received reply is malformed or incomplete.
     Parsing(ParsingError),
-    /// The outgoing request could not be serialized.
     Serialize(SerializeError),
-    /// The received reply at an unsuccessful native read/parse exit.
-    Response {
-        /// The reply being read.
-        stage: SocksReplyStage,
-        /// Only the bytes consumed or examined for this reply.
-        bytes: Bytes,
-        /// Whether the reply was completely parsed.
-        complete: bool,
-        /// The original native error.
-        error: Box<SocksError<C>>,
-    },
-}
-
-/// Which SOCKS5 reply the native parser was reading.
-#[derive(Debug, Clone, Copy)]
-pub enum SocksReplyStage {
-    /// Method negotiation (RFC 1928).
-    Method,
-    /// Username/password authentication (RFC 1929).
-    Authentication,
-    /// The SOCKS command reply (RFC 1928).
-    Command,
 }
 
 impl<C> SocksError<C> {
-    fn response(self, stage: SocksReplyStage, bytes: Bytes, complete: bool) -> Self {
-        if bytes.is_empty() {
-            return self;
-        }
-        Self::Response {
-            stage,
-            bytes,
-            complete,
-            error: Box::new(self),
-        }
-    }
-    /// Borrow an underlying connector failure, if this is one.
-    pub fn connection_error(&self) -> Option<&C> {
-        match self {
-            Self::Inner(error) => Some(error),
-            _ => None,
-        }
-    }
-
     /// Extract an underlying connector failure, preserving other errors.
     ///
     /// # Errors
@@ -141,54 +90,8 @@ where
     }
 }
 
-// Unlike read_message (also used by SOCKS4), this preserves the SOCKS5
-// parser's exact consumed slice before the caller reduces its status.
-async fn read_observed<T, M, C>(
-    conn: &mut T,
-    buf: &mut BytesMut,
-    stage: SocksReplyStage,
-) -> Result<(M, Bytes), SocksError<C>>
-where
-    T: Read + Unpin,
-    M: for<'a, 'b> TryFrom<&'a mut &'b [u8], Error = ParsingError>,
-{
-    let mut tmp = [0; 513];
-    loop {
-        let mut view = &buf[..];
-        match M::try_from(&mut view) {
-            Ok(result) => {
-                let consumed = buf.len() - view.len();
-                return Ok((result, buf.split_to(consumed).freeze()));
-            }
-            Err(ParsingError::Incomplete) => {}
-            Err(error) => {
-                let consumed = buf.len() - view.len();
-                return Err(SocksError::Parsing(error).response(
-                    stage,
-                    Bytes::copy_from_slice(&buf[..consumed]),
-                    false,
-                ));
-            }
-        }
-        let n = crate::rt::read(conn, &mut tmp).await.map_err(|error| {
-            SocksError::Io(error).response(stage, Bytes::copy_from_slice(buf), false)
-        })?;
-        if n == 0 {
-            return Err(SocksError::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "unexpected eof",
-            ))
-            .response(stage, Bytes::copy_from_slice(buf), false));
-        }
-        buf.extend_from_slice(&tmp[..n]);
-    }
-}
-
 impl<C> std::fmt::Display for SocksError<C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Self::Response { error, .. } = self {
-            return error.fmt(f);
-        }
         f.write_str("SOCKS error: ")?;
 
         match self {
@@ -204,18 +107,15 @@ impl<C> std::fmt::Display for SocksError<C> {
 
             Self::V4(e) => e.fmt(f),
             Self::V5(e) => e.fmt(f),
-            Self::Response { .. } => unreachable!(),
         }
     }
 }
 
-// SOCKS services already require C::Error: 'static. The owned response
-// wrapper needs that same lifetime to expose its inner error as a source.
-impl<C: std::fmt::Debug + std::fmt::Display + 'static> std::error::Error for SocksError<C> {
+// A handshake's I/O failure stays reachable as the error's source.
+impl<C: std::fmt::Debug + std::fmt::Display> std::error::Error for SocksError<C> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(error) => Some(error),
-            Self::Response { error, .. } => Some(&**error),
             _ => None,
         }
     }
@@ -464,28 +364,29 @@ mod returned_source_tests {
             .read_error(std::io::Error::other(Marker))
             .build();
         let mut peer = crate::rt::TokioIo::new(peer);
-        let result: Result<(v5::messages::ProxyRes, Bytes), SocksError<std::io::Error>> =
-            read_observed(&mut peer, &mut BytesMut::new(), SocksReplyStage::Command).await;
+        let result: Result<v5::messages::ProxyRes, SocksError<std::io::Error>> =
+            read_message(&mut peer, &mut BytesMut::new()).await;
         drop(peer);
         let error = result.err().unwrap();
-        let mut cause = error.source();
-        let io = loop {
-            let current = cause.expect("the original I/O source survives its reply wrapper");
-            if let Some(io) = current.downcast_ref::<std::io::Error>() {
-                break io;
-            }
-            cause = current.source();
-        };
+        let io = error
+            .source()
+            .and_then(|source| source.downcast_ref::<std::io::Error>())
+            .expect("the original I/O error is the source");
         assert_eq!(io.kind(), std::io::ErrorKind::Other);
         assert!(io.get_ref().unwrap().is::<Marker>());
-        match error {
-            SocksError::Response {
-                bytes, complete, ..
-            } => {
-                assert_eq!(bytes.as_ref(), &[5, 0, 0, 1, 127]);
-                assert!(!complete);
-            }
-            other => panic!("lost the consumed command prefix: {other}"),
-        }
+    }
+    #[tokio::test]
+    async fn an_early_end_is_an_unexpected_eof_source() {
+        use std::error::Error as _;
+        let peer = tokio_test::io::Builder::new().read(&[5, 0]).build();
+        let mut peer = crate::rt::TokioIo::new(peer);
+        let result: Result<v5::messages::ProxyRes, SocksError<std::io::Error>> =
+            read_message(&mut peer, &mut BytesMut::new()).await;
+        let error = result.err().unwrap();
+        let io = error
+            .source()
+            .and_then(|source| source.downcast_ref::<std::io::Error>())
+            .expect("the end of input is the source");
+        assert_eq!(io.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 }

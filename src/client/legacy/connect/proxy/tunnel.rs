@@ -27,48 +27,15 @@ enum Headers {
     Extra(HeaderMap),
 }
 
-/// Failure while opening a transport or establishing its CONNECT tunnel.
 #[derive(Debug)]
 pub enum TunnelError {
-    /// The underlying connector failed.
     ConnectFailed(Box<dyn StdError + Send + Sync>),
-    /// Tunnel I/O failed.
     Io(std::io::Error),
-    /// The target has no host.
     MissingHost,
-    /// The proxy requires authentication.
     ProxyAuthRequired,
-    /// The received head exceeds the native bound.
     ProxyHeadersTooLong,
-    /// The transport ended before a complete head.
     TunnelUnexpectedEof,
-    /// The proxy refused the tunnel or sent an invalid head.
     TunnelUnsuccessful,
-    /// The received head at an unsuccessful native read/parse exit.
-    Response {
-        /// The bytes already received for this head.
-        head: bytes::Bytes,
-        /// The status actually parsed, if any.
-        status: Option<u16>,
-        /// Whether the complete head boundary was parsed.
-        head_complete: bool,
-        /// The original native error.
-        error: Box<TunnelError>,
-    },
-}
-
-impl TunnelError {
-    fn response(self, head: &[u8], status: Option<u16>, head_complete: bool) -> Self {
-        if head.is_empty() {
-            return self;
-        }
-        Self::Response {
-            head: bytes::Bytes::copy_from_slice(head),
-            status,
-            head_complete,
-            error: Box::new(self),
-        }
-    }
 }
 
 pin_project! {
@@ -238,40 +205,28 @@ where
 
     loop {
         if pos == buf.len() {
-            return Err(TunnelError::ProxyHeadersTooLong.response(&buf[start..pos], None, false));
+            return Err(TunnelError::ProxyHeadersTooLong);
         }
         // The generic connector has no unread operation. Reading one byte here
         // leaves every tunneled byte in the original transport.
         let n = crate::rt::read(&mut conn, &mut buf[pos..pos + 1])
             .await
-            .map_err(|error| TunnelError::Io(error).response(&buf[start..pos], None, false))?;
+            .map_err(TunnelError::Io)?;
         if n == 0 {
-            return Err(TunnelError::TunnelUnexpectedEof.response(&buf[start..pos], None, false));
+            return Err(TunnelError::TunnelUnexpectedEof);
         }
         pos += n;
         let mut headers = [httparse::EMPTY_HEADER; 128];
         let mut response = httparse::Response::new(&mut headers);
         let status = response
             .parse(&buf[start..pos])
-            .map_err(|_| TunnelError::TunnelUnsuccessful.response(&buf[start..pos], None, false))?;
+            .map_err(|_| TunnelError::TunnelUnsuccessful)?;
         // Upstream reports a known refusal without waiting for the remaining
         // headers. Partial informational/success heads still need their boundary.
         match response.code {
-            Some(407) => {
-                return Err(TunnelError::ProxyAuthRequired.response(
-                    &buf[start..pos],
-                    response.code,
-                    status.is_complete(),
-                ));
-            }
+            Some(407) => return Err(TunnelError::ProxyAuthRequired),
             Some(100 | 102..=299) | None => {}
-            Some(_) => {
-                return Err(TunnelError::TunnelUnsuccessful.response(
-                    &buf[start..pos],
-                    response.code,
-                    status.is_complete(),
-                ));
-            }
+            Some(_) => return Err(TunnelError::TunnelUnsuccessful),
         }
         if status.is_partial() {
             continue;
@@ -282,21 +237,14 @@ where
         }
         return match response.code {
             Some(200..=299) => Ok(conn),
-            Some(407) => {
-                Err(TunnelError::ProxyAuthRequired.response(&buf[start..pos], response.code, true))
-            }
-            _ => {
-                Err(TunnelError::TunnelUnsuccessful.response(&buf[start..pos], response.code, true))
-            }
+            Some(407) => Err(TunnelError::ProxyAuthRequired),
+            _ => Err(TunnelError::TunnelUnsuccessful),
         };
     }
 }
 
 impl std::fmt::Display for TunnelError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Self::Response { error, .. } = self {
-            return error.fmt(f);
-        }
         f.write_str("tunnel error: ")?;
 
         f.write_str(match self {
@@ -307,7 +255,6 @@ impl std::fmt::Display for TunnelError {
             TunnelError::TunnelUnsuccessful => "unsuccessful",
             TunnelError::ConnectFailed(_) => "failed to create underlying connection",
             TunnelError::Io(_) => "io error establishing tunnel",
-            TunnelError::Response { .. } => unreachable!(),
         })
     }
 }
@@ -317,7 +264,6 @@ impl std::error::Error for TunnelError {
         match self {
             TunnelError::Io(e) => Some(e),
             TunnelError::ConnectFailed(e) => Some(&**e),
-            TunnelError::Response { error, .. } => Some(&**error),
             _ => None,
         }
     }
@@ -366,11 +312,7 @@ mod tests {
         let err = handshake(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
             .await
             .unwrap_err();
-        assert!(matches!(
-            err,
-            TunnelError::Response { status: Some(407), ref error, .. }
-                if matches!(**error, TunnelError::ProxyAuthRequired)
-        ));
+        assert!(matches!(err, TunnelError::ProxyAuthRequired));
     }
 
     #[tokio::test]
@@ -378,20 +320,12 @@ mod tests {
         let err = handshake(b"HTTP/1.1 500 Internal Server Error\r\n\r\n")
             .await
             .unwrap_err();
-        assert!(matches!(
-            err,
-            TunnelError::Response { status: Some(500), ref error, .. }
-                if matches!(**error, TunnelError::TunnelUnsuccessful)
-        ));
+        assert!(matches!(err, TunnelError::TunnelUnsuccessful));
     }
 
     #[tokio::test]
     async fn malformed_status_is_rejected() {
         let err = handshake(b"HTTP/1.1 2000 OK\r\n\r\n").await.unwrap_err();
-        assert!(matches!(
-            err,
-            TunnelError::Response { status: None, ref error, .. }
-                if matches!(**error, TunnelError::TunnelUnsuccessful)
-        ));
+        assert!(matches!(err, TunnelError::TunnelUnsuccessful));
     }
 }

@@ -130,76 +130,31 @@ hyper/h2 (exit 0). Strict all-target Clippy still exits 101 with the same
 15 library / 20 library-test diagnostics in unchanged files; none names
 this classifier or regression. No baseline repair or suppression.
 
-## W17b opener admission and transport custody
+## Owned transports
 
-Ported only SocketAdmission, SocketAdmissionRefused, SocketConnector and
-OwnedTransport from 41f87272, plus guarded SOCKS error extraction. The current
-1f833099 CONNECT, IPv6 and reused-connection fixes remain. No PoolLimit or
-legacy pool rewrite is ported.
+`OwnedTransport` keeps a caller's guard with a supplied stream until the
+physical connection closes, through map and TLS/proxy extraction
+(`connect::owned::tests`). Boundless and its reqwest fork supply it from
+their dialers.
 
-At upstream d480d9f8 and pinned http.rs::call_async, native DNS is collected
-into an unguarded Vec before candidate connect. Collection now borrows the
-original iterator and retains it through candidate destruction, including
-future cancellation. The TCP race and timeouts remain upstream's.
-SocketConnecting destroys a failed/cancelled native dial before its opaque
-guard; successful streams retain it through map and TLS/proxy extraction.
-SocketAdmissionRefused::new marks caller admission of DNS query/results as
-well as socket admission, so a SOCKS adapter can stop fallback without
-stringifying the original error. Ordinary native failures stay unmarked.
+Socket admission (`SocketAdmission`, `SocketAdmissionRefused`,
+`SocketConnector`), the DNS result lifetime it needed (the `R::Addrs: Send`
+bound and the retained resolver iterator in `HttpConnector`), and their
+`tests/socket_ownership.rs` were removed: Boundless never used them.
+`HttpConnector` is upstream's again.
 
-Regression ports: tests/socket_ownership.rs and connect::owned::tests.
-Boundless supplies the account, route and DNS ownership tests.
+## SOCKS handshake source and connector failure
 
-The two Service implementations for HttpConnector and SocketConnector now require
-`R::Addrs: Send`. This intentional minimal restriction keeps resolution custody
-across the asynchronous dial: upstream consumes the iterator into SocketAddrs
-before dialing, which would drop Boundless's DNS admission early. Both consumers
-(Boundless and its reqwest fork) already supply Send iterators. This bound at
-those two implementations is the only signature change required by the custody
-port; no other public signature is changed.
-
-W17b port validation on macOS arm64 with consumer Rust 1.97.0: the four
-socket-ownership integration tests and the OwnedTransport extraction unit test
-pass (exit 0), using the consumer's pinned hyper/h2. Strict `cargo clippy
---features full --lib --tests -- -D warnings` exits 101: 15 library and 22
-library-test diagnostics in unchanged pool/client/cache, old constructors,
-DNS and server/test code. None names owned.rs, socket.rs or the retained
-resolver-iterator change. The diagnostic expressions and signatures remain in
-base 1f833099; no unrelated cleanup or lint suppression is included.
-
-The continuation also passes `pending_native_dial_keeps_the_collected_resolution_until_cancelled`
-at the real nonblocking TCP dial: an immediately ready resolver returns a guarded
-iterator, collection must retain that guard while the dial is pending, and
-cancellation destroys it. Upstream's consuming collection drops it before that
-point. All five socket-ownership tests now pass (exit 0); with the extraction
-unit test this is six focused tests. No public or production API changed in
-this test follow-up.
-
-
-## W5-D8: returned error and received reply fidelity
-
-Upstream d480d9f8, and still v0.1.21 (`src/client/legacy/connect/proxy/tunnel.rs:211-228`),
-discards CONNECT heads/status and consumed SOCKS replies
-at error exits; SocksError exposes no I/O source. Retain only already read
-head/consumed reply bytes and original authentication status in returned error
-wrappers, before parser advancement or bool/enum reduction. Expose existing
-I/O sources; callers still extract generic lower connector errors through the
-existing connection_error API. No connector bounds change.
-The pinned immediate CONNECT refusal, informational/success parsing, early
-tunnel-byte preservation, receive bounds and SOCKS addressing remain. No read
-is added to finish evidence; malformed replies retain only examined prefixes.
-Release 0.1.21's `tunnel` tests for 407, 500 and a malformed status match the
-bare refusal; with this patch the refusal arrives inside `Response`, so those
-tests assert its parsed status and the inner refusal.
-
-Historical regression evidence, before the 0.1.21 rebuild, on macOS arm64, Rust 1.98.1, through build-slot:
-
-- `cargo test -p hyper-util --locked --features full --config <consumer patches> -- final_connect_refusals failed_socks_exchanges fragmented_connect failed_connect_reads returned_source_tests`: exit 0, five tests passed. Real CONNECT peers cover immediate final refusal, exact EOF/8192-byte prefixes and preserved early tunnel bytes. SOCKS peers cover original authentication status and an examined malformed command prefix; the typed I/O test keeps its source after native destruction.
-- Strict `cargo clippy -p hyper-util --lib --tests --locked --features full --config <consumer patches> -- -D warnings`: exit 101, 17 library and 24 library-test diagnostics, all in files unchanged from aa6eb542 (legacy client/pool/connect HTTP/DNS, client cache/singleton and server auto). No D8 diagnostic, unrelated fix or waiver.
-
-Historical: the final targeted preservation rerun used the same feature/config selection and exited 0: eleven tests passed (the five reply/source cases above, reused-connection retry opt-out/unstarted preservation, and all five socket/DNS admission and transport-extraction ownership cases).
-
-The consumer patch configuration selects its pinned hyper/rustls and the D8 h2/reqwest work branches. Boundless's adapter tests exercise the published Git pins, including the declared-hop and optional-capture effects. Pre-landing lanes remain the landing owner's gate.
+Upstream v0.1.21's `SocksError` has no `Error::source`. The fork returns the
+handshake's I/O error as its source, so a caller walking the chain finds the
+I/O kind of a failed or truncated SOCKS reply; Boundless's installer answers a
+handshake EOF as `unexpected_eof` from it. `into_connection_error` extracts an
+underlying connector failure; reqwest's SOCKS route calls it. The received
+reply bytes, the SOCKS reply stage and the CONNECT head that the fork used to
+wrap around these errors (`SocksError::Response`, `TunnelError::Response`) were
+removed with the borrowed `connection_error`, and the error types are no
+longer re-exported: nothing read them. `returned_source_tests` checks the I/O
+source for a read error and for an early end of input.
 
 ## Selected-connection admission (Access limits R4)
 
@@ -226,8 +181,8 @@ completion, cancellation and retry behavior. No timeout or pool policy is added.
 admission sends no request, cancellation/refusal leaves a reused sender usable,
 a pool return cannot abandon an acquiring foreground dial, dropping that request
 actually drops its dial, and concurrent HTTP/2 initial connections/arbitration
-and admitted/refused streams remain independent. Existing source/error, socket
-ownership, CONNECT, reused-retry and pool regressions remain intact.
+and admitted/refused streams remain independent. Existing source/error, CONNECT,
+reused-retry and pool regressions remain intact.
 
 On macOS arm64, consumer Rust 1.97.0 with its pinned hyper/h2, all-feature tests
 pass (141 passed, nine ignored, including docs); the additional concurrent
